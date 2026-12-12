@@ -212,14 +212,19 @@ jobs:
                   rows.append((len(asyncio.all_tasks(loop)), _vmrss()))
               return rows
 
-          def m_contend(iters):
+          def m_contend(iters, mode="all_tasks"):
               loop = _loop()
               stop = threading.Event()
               calls = [0]
 
               def reader():
                   while not stop.is_set():
-                      asyncio.all_tasks(loop)
+                      if mode == "all_tasks":
+                          asyncio.all_tasks(loop)
+                      elif mode == "noop":
+                          loop.time()
+                      else:
+                          {i for i in range(16)}
                       calls[0] += 1
 
               def attrs():
@@ -316,8 +321,8 @@ jobs:
           def fn_retention_server(b, batches, per):
               return _call(b, "retention-server", batches, per)
 
-          def fn_contend(b, iters):
-              return _call(b, "contend", iters)
+          def fn_contend(b, iters, mode):
+              return _call(b, "contend", iters, mode)
 
           def fn_profiler(b):
               return _call(b, "profiler")
@@ -391,7 +396,7 @@ jobs:
                   else:
                       print(f"  {label:32} {len(res['groups'])} group(s): {res['groups']}")
 
-              print("\ncontended attribute access while another thread calls all_tasks():")
+              print("\ncontended attribute access, with a control reader:")
               if cores < 2:
                   print("  NOT MEASURED: this machine has one core, so two threads never run at")
                   print("  the same time and any figure here would be a scheduling artefact.")
@@ -403,9 +408,14 @@ jobs:
                   print("  (free-threaded builds: the only configuration where the per-loop")
                   print("   lock can cost anything, so it is measured there)")
               for label, b in cbin:
-                  alone, contended, calls = fn_contend(b, iters)
-                  print(f"  {label:32} alone {_fmt(alone):>9}  contended {_fmt(contended):>9}"
-                        f"  ({contended / alone:.2f}x)  reader did {calls} all_tasks() calls")
+                  print(f"  {label}")
+                  for mode, desc in (("noop", "trivial call"),
+                                     ("alloc", "set allocation"),
+                                     ("all_tasks", "all_tasks()")):
+                      alone, contended, calls = fn_contend(b, iters, mode)
+                      print(f"    reader does {desc:16} alone {_fmt(alone):>9}"
+                            f"  contended {_fmt(contended):>9}"
+                            f"  ({contended / alone:5.2f}x)  reader calls {calls}")
 
           def main():
               cmd = sys.argv[1]
@@ -423,7 +433,7 @@ jobs:
               elif cmd == "retention-server":
                   print(json.dumps({"v": m_retention_server(int(a[0]), int(a[1]))}))
               elif cmd == "contend":
-                  print(json.dumps({"v": m_contend(int(a[0]))}))
+                  print(json.dumps({"v": m_contend(int(a[0]), a[1] if len(a) > 1 else "all_tasks")}))
               elif cmd == "profiler":
                   print(json.dumps({"v": m_profiler(sys.executable)}))
               elif cmd == "suite":
