@@ -4804,23 +4804,44 @@ _asyncio_all_tasks_impl(PyObject *module, PyObject *loop)
             Py_ssize_t n = ntasks + npy;
             if (n <= cap) {
                 Py_ssize_t i = 0;
+                int truncated = 0;
                 for (Py_ssize_t k = 0; k < ntasks; k++) {
                     Py_INCREF(reg->tasks[k]);
                     items[i++] = (TaskObj *)reg->tasks[k];
                 }
                 if (reg->py_tasks != NULL) {
-                    for (Py_ssize_t j = 0; j < npy && i < cap; j++) {
-                        PyObject *item = PyList_GetItemRef(reg->py_tasks, j);
-                        if (item == NULL) {
-                            PyErr_Clear();
+                    /* The Python list is guarded by its own critical section,
+                       not by the registry's lock, so its size and its items are
+                       read together under that section rather than under a lock
+                       that does not protect them. */
+                    PyObject *py_tasks = Py_NewRef(reg->py_tasks);
+                    Py_BEGIN_CRITICAL_SECTION(py_tasks);
+                    Py_ssize_t npy_now = PyList_GET_SIZE(py_tasks);
+                    for (Py_ssize_t j = 0; j < npy_now; j++) {
+                        if (i >= cap) {
+                            /* The list grew between the count and this fill:
+                               the snapshot would be short, so retry with a
+                               bigger array instead of silently dropping
+                               tasks. */
+                            truncated = 1;
                             break;
                         }
-                        items[i++] = (TaskObj *)item;
+                        items[i++] = (TaskObj *)Py_NewRef(
+                            PyList_GET_ITEM(py_tasks, j));
                     }
+                    Py_END_CRITICAL_SECTION();
+                    Py_DECREF(py_tasks);
                 }
-                count = i;
+                if (!truncated) {
+                    count = i;
+                    PyMutex_Unlock(lock);
+                    break;
+                }
                 PyMutex_Unlock(lock);
-                break;
+                PyMem_Free(items);
+                items = NULL;
+                cap = 0;
+                continue;
             }
             PyMutex_Unlock(lock);
             PyMem_Free(items);
@@ -5280,9 +5301,11 @@ static PyObject *
 _asyncio_mark_task_reported(PyObject *module, PyObject *task)
 {
     asyncio_state *state = get_asyncio_state(module);
-    if (!PyObject_TypeCheck(task, state->TaskType)) {
-        /* Not one of ours: the Python path has no flag to set, so let the
-           caller report it. */
+    if (state->TaskType == NULL || !PyObject_TypeCheck(task, state->TaskType)) {
+        /* Not one of ours - or the module is far enough through teardown that
+           its TaskType is gone: the Python path has no flag to set, so let the
+           caller report it. Checking for NULL first matters because
+           PyObject_TypeCheck() dereferences it. */
         Py_RETURN_TRUE;
     }
     int already;
