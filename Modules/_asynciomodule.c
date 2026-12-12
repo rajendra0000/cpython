@@ -2376,8 +2376,17 @@ loop_task_registry_traverse(PyObject *op, visitproc visit, void *arg)
        are kept alive by the array's references, not by this lock, and nothing
        the walk does can run Python. */
     PyMutex_Lock(&registry->lock);
+    /* Not Py_VISIT: that macro returns as soon as the visitor returns nonzero,
+       which would leave this mutex locked for good. gc.get_referents visits
+       with a visitor that appends to a list, so a failed append is enough to
+       hang the next registration on this loop. The unlock is explicit on both
+       paths. */
     for (Py_ssize_t i = 0; i < registry->ntasks; i++) {
-        Py_VISIT(registry->tasks[i]);
+        int r = visit(registry->tasks[i], arg);
+        if (r != 0) {
+            PyMutex_Unlock(&registry->lock);
+            return r;
+        }
     }
     PyMutex_Unlock(&registry->lock);
     Py_VISIT(registry->py_tasks);
@@ -2718,8 +2727,16 @@ register_task_in_weak_set(asyncio_state *state, TaskObj *task, PyObject *saved)
     PyObject *res = PyObject_CallMethodOneArg(
         state->non_asyncio_tasks, &_Py_ID(add), (PyObject *)task);
     if (res == NULL) {
-        PyErr_Clear();
-        PyErr_SetRaisedException(saved);
+        if (saved != NULL) {
+            /* The caller had an exception of its own in flight; its contract is
+               that this function leaves that one in place. */
+            PyErr_Clear();
+            PyErr_SetRaisedException(saved);
+        }
+        /* With nothing saved, the weak set's own failure is the only error
+           there is: clearing it returned -1 with no exception set, so
+           Task.__init__ raised SystemError instead of the real cause - a
+           TypeError from an unhashable Task subclass, for instance. */
         return -1;
     }
     Py_DECREF(res);
@@ -2800,15 +2817,23 @@ register_task(TaskObj *task)
             reg->tasks[reg->ntasks++] = Py_NewRef(task);
             reg->version++;
             reg->owner_tid = (uint64_t)_PyThreadState_GET()->native_thread_id;
-            /* The flags are written under the task's own critical section, the
-               same one unregister_task() claims them with, so the two cannot
-               interleave. Holding the registry lock here and the task section
-               there is not an inversion: unregister_task() releases the task
-               section before it takes the registry lock. */
-            Py_BEGIN_CRITICAL_SECTION(task);
+            /* These two fields are written under the registry lock alone, not
+               under the task's critical section, and that is deliberate: taking
+               the task section while holding the raw registry mutex can
+               deadlock the free-threaded build. A thread parked on a contended
+               critical section is detached from the world, so a stop-the-world
+               collection treats it as detached and walks the registry, whose
+               tp_traverse takes this same mutex - a lock whose owner cannot be
+               resumed until the world restarts.
+               Writing them here without the task section is safe because the
+               task has just been constructed and has not been published
+               anywhere yet: no other thread can reach it, so nothing can read
+               these fields concurrently. unregister_task() takes the task
+               section and then the registry lock, which is the other order and
+               is safe because it drops the task section before taking the
+               lock. */
             task->task_registered = 1;
             task->task_registry = registry;   /* the reference is transferred */
-            Py_END_CRITICAL_SECTION();
             PyMutex_Unlock(&reg->lock);
             break;
         }
