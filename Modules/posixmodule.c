@@ -824,6 +824,25 @@ PyOS_AfterFork_Child(void)
     // the child can inherit this mutex locked.
     tstate->interp->asyncio_registries_lock = (PyMutex){0};
 
+    // gh-91887: and the same is true of each registry's own mutex. Every
+    // registry of every interpreter stays linked in its interpreter's index
+    // until it is deallocated - released or not - so the whole index is walked
+    // here, before anything below can clear an interpreter and run destructors
+    // that touch a registry. The walk takes no lock and calls no Python: this
+    // thread is the only one running, and the runtime's interpreter list was
+    // reinitialised at the top of this function, so reading it is safe.
+    for (PyInterpreterState *interp = runtime->interpreters.head;
+         interp != NULL; interp = interp->next) {
+        _PyMutex_at_fork_reinit(&interp->asyncio_registries_lock);
+        struct llist_node *head = &interp->asyncio_registries_head;
+        for (struct llist_node *node = head->next; node != head;
+             node = node->next) {
+            _PyAsyncioRegistryPrefix *registry =
+                (_PyAsyncioRegistryPrefix *)node;
+            _PyMutex_at_fork_reinit(&registry->lock);
+        }
+    }
+
     // Thread-state cleanup can run finalizers that issue warnings.
     _PyWarnings_AfterFork(tstate->interp);
 

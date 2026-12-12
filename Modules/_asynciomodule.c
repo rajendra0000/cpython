@@ -114,12 +114,16 @@ typedef struct TaskObj {
 
 typedef struct {
     PyObject_HEAD
+    /* The first two members are the core-visible prefix declared as
+       _PyAsyncioRegistryPrefix in pycore_interp_structs.h: the core walks the
+       interpreter's index after fork and reinitialises `lock` without knowing
+       anything else about this struct. Do not reorder them. */
     struct llist_node node;        /* interpreter's index of registries */
+    PyMutex lock;                  /* guards node, tasks and py_tasks */
     PyObject **tasks;              /* owned: one strong reference per task */
     Py_ssize_t ntasks;
     Py_ssize_t tasks_cap;
     PyObject *py_tasks;            /* list: tasks registered by the Python path */
-    PyMutex lock;                  /* guards node, tasks and py_tasks */
     uint64_t owner_tid;            /* thread that last registered a task here */
     int released;                  /* set by release_registry() */
     PyInterpreterState *interp;    /* the interpreter this registry is linked in */

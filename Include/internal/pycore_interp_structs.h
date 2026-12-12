@@ -832,6 +832,15 @@ typedef _Py_CODEUNIT *(*_PyJitEntryFuncPtr)(struct _PyExecutorObject *exec, _PyI
 
    The PyInterpreterState typedef is in Include/pytypedefs.h.
    */
+/* gh-91887: the prefix of a loop's task registry that the core touches after
+   fork. The rest of the struct is private to _asyncio; the registry type must
+   begin with exactly these two members, in this order, so that a node pointer
+   taken from `asyncio_registries_head` can be cast to this type. */
+typedef struct {
+    struct llist_node node;
+    PyMutex lock;
+} _PyAsyncioRegistryPrefix;
+
 struct _is {
 
     /* This struct contains the eval_breaker,
@@ -972,6 +981,10 @@ struct _is {
     struct llist_node asyncio_registries_head;
     // Guards insertion into and removal from `asyncio_registries_head`.
     PyMutex asyncio_registries_lock;
+    // After fork the core walks `asyncio_registries_head` to reinitialise each
+    // registry's mutex. The full registry struct is private to _asyncio, so the
+    // part the core needs is declared as _PyAsyncioRegistryPrefix above: every
+    // registry must begin with those two members, in that order.
 
     // Per-interpreter state for the obmalloc allocator.  For the main
     // interpreter and for all interpreters that don't have their
