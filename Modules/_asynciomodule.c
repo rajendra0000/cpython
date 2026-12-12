@@ -117,7 +117,8 @@ typedef struct {
     /* The first two members are the core-visible prefix declared as
        _PyAsyncioRegistryPrefix in pycore_interp_structs.h: the core walks the
        interpreter's index after fork and reinitialises `lock` without knowing
-       anything else about this struct. Do not reorder them. */
+       anything else about this struct. Do not reorder them; the static
+       assertions after this struct enforce it. */
     struct llist_node node;        /* interpreter's index of registries */
     PyMutex lock;                  /* guards node, tasks and py_tasks */
     PyObject **tasks;              /* owned: one strong reference per task */
@@ -129,6 +130,18 @@ typedef struct {
     PyInterpreterState *interp;    /* the interpreter this registry is linked in */
     uint64_t version;              /* bumped under lock on every change */
 } LoopTaskSetObject;
+
+/* gh-91887: the fork reset in PyOS_AfterFork_Child() casts a node pointer from
+   the interpreter's index to _PyAsyncioRegistryPrefix and reinitialises the
+   mutex it finds there. That is only correct while the registry begins with
+   exactly those two members in that order, which a comment alone cannot
+   guarantee. */
+_Static_assert(offsetof(LoopTaskSetObject, lock) -
+               offsetof(LoopTaskSetObject, node) ==
+               offsetof(_PyAsyncioRegistryPrefix, lock),
+               "the registry's mutex must sit where the prefix puts it: the "
+               "fork reset casts a node pointer to the prefix and reinitialises "
+               "the mutex it finds there");
 
 typedef struct {
     PyObject_HEAD
@@ -2381,12 +2394,20 @@ static int
 loop_task_registry_clear(PyObject *op)
 {
     LoopTaskSetObject *registry = (LoopTaskSetObject *)op;
-    /* Unlink from the interpreter's index without the index lock and without
-       touching the interpreter: a collection is the only caller that can reach
-       a still-linked registry, and it runs either holding the GIL or with the
-       world stopped, so no profiler walk can be in progress. */
+    /* Unlink from the interpreter's index under the index lock, the way the
+       dealloc path does. A collection is not a stop-the-world moment in the
+       free-threaded build: tp_clear runs after the world is restarted, so
+       another thread can be inserting a registry into this same index while
+       this one removes itself. */
     if (registry->node.next != NULL) {
-        llist_remove(&registry->node);
+        PyInterpreterState *interp = registry->interp;
+        if (interp != NULL) {
+            PyMutex_Lock(&interp->asyncio_registries_lock);
+            if (registry->node.next != NULL) {
+                llist_remove(&registry->node);
+            }
+            PyMutex_Unlock(&interp->asyncio_registries_lock);
+        }
     }
     /* Detach the array first, then release it. A decref runs the task's
        finalizer, which can re-enter, and it must not find a half-emptied array
@@ -5092,28 +5113,49 @@ module_clear(PyObject *mod)
     }
     PyMutex_Unlock(&interp->asyncio_registries_lock);
     if (first != head) {
-        struct llist_node *node = first;
-        for (;;) {
-            struct llist_node *next = node->next == first ? NULL : node->next;
-            LoopTaskSetObject *registry =
-                llist_data(node, LoopTaskSetObject, node);
-            Py_INCREF(registry);
-            /* Unlink from the detached chain before releasing: the reference
-               taken above is what keeps the registry alive, and its dealloc
-               must not find it still linked anywhere. */
-            node->prev->next = node->next;
-            node->next->prev = node->prev;
-            node->next = NULL;
-            node->prev = NULL;
-            if (!registry->released) {
-                PyObject *pending = release_registry(registry);
-                Py_XDECREF(pending);
+        /* Count the detached chain before unlinking anything. Unlinking a node
+           rewrites its neighbours' pointers, so a walk that used the chain
+           itself to find its way back to the start would lose the wrap marker
+           as soon as the first node was unlinked and then visit the last node
+           again, with both of its pointers cleared. The count is taken while
+           the chain is intact, and the second pass unlinks as it goes. */
+        Py_ssize_t nregistries = 1;
+        for (struct llist_node *n = first->next; n != first; n = n->next) {
+            nregistries++;
+        }
+        /* Hold every registry before releasing any. Releasing drops the last
+           references to that registry's tasks, their finalizers run Python, and
+           that Python can drop the last reference to another loop whose
+           registry then deallocs and unlinks its node out of the chain being
+           walked. With a reference held for all of them first, no dealloc can
+           happen until the array is walked, and every node is unlinked before
+           the first release, so no dealloc finds one still linked. */
+        LoopTaskSetObject **regs = PyMem_New(LoopTaskSetObject *, nregistries);
+        if (regs != NULL) {
+            Py_ssize_t nheld = 0;
+            struct llist_node *node = first;
+            for (Py_ssize_t i = 0; i < nregistries; i++) {
+                LoopTaskSetObject *registry =
+                    llist_data(node, LoopTaskSetObject, node);
+                Py_INCREF(registry);
+                regs[nheld++] = registry;
+                node = node->next;
             }
-            Py_DECREF(registry);
-            if (next == NULL) {
-                break;
+            for (Py_ssize_t i = 0; i < nheld; i++) {
+                struct llist_node *nd = &regs[i]->node;
+                nd->prev->next = nd->next;
+                nd->next->prev = nd->prev;
+                nd->next = NULL;
+                nd->prev = NULL;
             }
-            node = next;
+            for (Py_ssize_t i = 0; i < nheld; i++) {
+                if (!regs[i]->released) {
+                    PyObject *pending = release_registry(regs[i]);
+                    Py_XDECREF(pending);
+                }
+                Py_DECREF(regs[i]);
+            }
+            PyMem_Free(regs);
         }
     }
 
@@ -5424,7 +5466,11 @@ _asyncio_register_py_task_impl(PyObject *module, PyObject *loop, PyObject *task)
     }
     LoopTaskSetObject *reg = (LoopTaskSetObject *)registry;
     PyMutex_Lock(&reg->lock);
-    PyObject *py_tasks = reg->py_tasks;
+    /* Re-check released under the lock: close() may have run between the
+       lookup above and this point, in which case py_tasks has been detached and
+       an append would go into a list nothing owns. register_task() refuses that
+       same window, and the two paths have to agree. */
+    PyObject *py_tasks = reg->released ? NULL : reg->py_tasks;
     Py_XINCREF(py_tasks);
     PyMutex_Unlock(&reg->lock);
     Py_DECREF(registry);
