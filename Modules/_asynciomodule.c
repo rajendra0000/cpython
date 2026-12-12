@@ -4937,6 +4937,17 @@ _asyncio_all_tasks_impl(PyObject *module, PyObject *loop)
                     break;
                 }
                 PyMutex_Unlock(lock);
+                /* Every entry copied so far holds a reference of its own, so
+                   the retry has to give them back: freeing the buffer alone
+                   leaked one reference per task in it, on the public API.
+                   Not covered by a test - in the default build nothing runs
+                   between the count and the fill, so the short-snapshot branch
+                   needs another thread appending to the Python list, and a
+                   free-threaded test that tries to hit that window cannot be
+                   relied on to hit it. */
+                for (Py_ssize_t k = 0; k < i; k++) {
+                    Py_DECREF(items[k]);
+                }
                 PyMem_Free(items);
                 items = NULL;
                 cap = 0;
