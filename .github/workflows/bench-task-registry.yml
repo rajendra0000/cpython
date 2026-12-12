@@ -1,0 +1,522 @@
+# Benchmark: per-loop strong task references (gh-91887 branch) against the
+# per-thread borrowed-reference list (main), on a runner with several cores.
+#
+# Run it by hand: Actions -> "bench task registry" -> Run workflow.
+# Nothing here is a test of correctness and nothing is published; it prints one
+# table to the log and to the run summary.
+#
+# What it does:
+#   1. prints the runner's core count, model and memory, so the numbers are
+#      attributable
+#   2. checks out the two revisions (main's per-thread design and the branch's
+#      per-loop design) into separate directories
+#   3. builds each of them twice, out of tree: ./configure and
+#      ./configure --disable-gil, with -j$(nproc)
+#   4. fails loudly if either build does not produce an interpreter, or if the
+#      free-threaded build is not actually free-threaded
+#   5. runs the non-parallel measurements on the release pair and the contention
+#      test on the free-threaded pair, and prints the table
+#
+# It needs no secrets: a public fork's workflow run is readable by anyone.
+
+name: bench task registry
+
+on:
+  push:
+    branches:
+      - bench/task-registry
+  workflow_dispatch:
+    inputs:
+      main_sha:
+        description: revision with the per-thread borrowed-reference list
+        default: 037990a23ece95f931e3f01226acc1ebd24f371b
+        required: true
+      branch_sha:
+        description: revision with the per-loop strong-reference registry
+        default: f96aa5e0e1a530eed397de518cc9351166e81268
+        required: true
+      rounds:
+        description: rounds per measurement (median is reported)
+        default: "3"
+        required: false
+      iters:
+        description: attribute accesses per contention run
+        default: "200000"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: runner
+        run: |
+          set -euo pipefail
+          echo "cores: $(nproc)"
+          grep -m1 'model name' /proc/cpuinfo || true
+          free -m | head -2
+          cc --version | head -1
+
+      - name: build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config libssl-dev \
+            zlib1g-dev libbz2-dev liblzma-dev libffi-dev libreadline-dev \
+            libsqlite3-dev uuid-dev tk-dev libncurses-dev
+
+      - name: checkout main revision (release)
+        uses: actions/checkout@v4
+        with:
+          repository: python/cpython
+          ref: ${{ inputs.main_sha }}
+          path: main-rel
+          fetch-depth: 1
+
+      - name: checkout main revision (free-threaded)
+        uses: actions/checkout@v4
+        with:
+          repository: python/cpython
+          ref: ${{ inputs.main_sha }}
+          path: main-ft
+          fetch-depth: 1
+
+      - name: checkout branch revision (release)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch_sha }}
+          path: branch-rel
+          fetch-depth: 1
+
+      - name: checkout branch revision (free-threaded)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch_sha }}
+          path: branch-ft
+          fetch-depth: 1
+
+      - name: write the measurement driver
+        run: |
+          set -euo pipefail
+          cat > bench.py <<'PY'
+          """Measurement half of bench-gh91887.sh. Not meant to be run directly by hand."""
+          import asyncio, gc, json, os, statistics, subprocess, sys, threading, time, weakref
+
+          def _loop():
+              return asyncio.new_event_loop()
+
+          async def _park():
+              await asyncio.sleep(1000)
+
+          def _pending(loop, n):
+              return [loop.create_task(_park()) for _ in range(n)]
+
+          def _vmrss():
+              with open("/proc/self/status") as f:
+                  for line in f:
+                      if line.startswith("VmRSS:"):
+                          return int(line.split()[1])
+              return 0
+
+          def m_create(n):
+              loop = _loop()
+              t0 = time.perf_counter()
+              ts = _pending(loop, n)
+              for t in ts:
+                  t.cancel()
+              dt = time.perf_counter() - t0
+              loop.run_until_complete(asyncio.sleep(0))
+              loop.close()
+              return dt
+
+          def m_alltasks(n, reps):
+              loop = _loop()
+              ts = _pending(loop, n)
+              loop.run_until_complete(asyncio.sleep(0))
+              out = []
+              for _ in range(reps):
+                  t0 = time.perf_counter()
+                  asyncio.all_tasks(loop)
+                  out.append(time.perf_counter() - t0)
+              for t in ts:
+                  t.cancel()
+              loop.run_until_complete(asyncio.sleep(0))
+              loop.close()
+              return out
+
+          def m_close(n):
+              loop = _loop()
+              reports = []
+              loop.set_exception_handler(lambda l, c: reports.append(c.get("message")))
+              ts = _pending(loop, n)
+              loop.run_until_complete(asyncio.sleep(0))
+              t0 = time.perf_counter()
+              loop.close()
+              dt = time.perf_counter() - t0
+              # No cancelling afterwards: the loop is closed, and a closed loop refuses
+              # call_soon, which is what Task.cancel needs.
+              del ts
+              return dt, len(reports)
+
+          def m_rss(n):
+              loop = _loop()
+              ts = _pending(loop, n)
+              loop.run_until_complete(asyncio.sleep(0))
+              peak = _vmrss()
+              for t in ts:
+                  t.cancel()
+              loop.run_until_complete(asyncio.sleep(0))
+              loop.close()
+              return peak
+
+          def m_retention():
+              """One forgotten task. The future is not kept anywhere but the task's own
+              frame, so the only reference cycle is task -> frame -> future -> task, which
+              the collector can break. On main that means the task is collected; on the
+              branch the loop's registry holds it."""
+              loop = _loop()
+              holder = {}
+
+              async def waiter():
+                  await loop.create_future()
+
+              async def driver():
+                  t = loop.create_task(waiter())
+                  holder["ref"] = weakref.ref(t)
+                  await asyncio.sleep(0)
+
+              loop.run_until_complete(driver())
+              gc.collect()
+              alive = holder["ref"]() is not None
+              loop.close()
+              return alive
+
+          def m_retention_server(batches, per_batch):
+              loop = _loop()
+              rows = []
+
+              async def waiter():
+                  await loop.create_future()
+
+              for _ in range(batches):
+                  ts = [loop.create_task(waiter()) for _ in range(per_batch)]
+                  for _ in range(3):
+                      loop.call_soon(lambda: None)
+                      loop._run_once()
+                  del ts
+                  gc.collect()
+                  rows.append((len(asyncio.all_tasks(loop)), _vmrss()))
+              return rows
+
+          def m_contend(iters):
+              loop = _loop()
+              stop = threading.Event()
+              calls = [0]
+
+              def reader():
+                  while not stop.is_set():
+                      asyncio.all_tasks(loop)
+                      calls[0] += 1
+
+              def attrs():
+                  t0 = time.perf_counter()
+                  for i in range(iters):
+                      loop.probe = i
+                      loop.probe
+                  return time.perf_counter() - t0
+
+              alone = attrs()
+              th = threading.Thread(target=reader, daemon=True)
+              th.start()
+              contended = attrs()
+              stop.set()
+              th.join(5)
+              loop.close()
+              return alone, contended, calls[0]
+
+          PROF_PARENT = r'''
+          import json, subprocess, sys, time
+          from _remote_debugging import RemoteUnwinder
+
+          CHILD = r"""
+          import asyncio, json, time
+          def make_loop():
+              loop = asyncio.new_event_loop()
+              holder = {}
+              async def waiter():
+                  holder["fut"] = loop.create_future()
+                  await holder["fut"]
+              t = loop.create_task(waiter())
+              loop.run_until_complete(asyncio.sleep(0))
+              return loop, t
+          make_loop()
+          make_loop()
+          print(json.dumps({"ready": True}), flush=True)
+          time.sleep(120)
+          """
+          child = subprocess.Popen([sys.executable, "-W", "ignore", "-c", CHILD],
+                                   stdout=subprocess.PIPE, text=True)
+          child.stdout.readline()
+          out, last = None, None
+          for _ in range(50):
+              try:
+                  out = RemoteUnwinder(child.pid, debug=True).get_all_awaited_by()
+                  break
+              except RuntimeError as exc:
+                  last = exc
+                  time.sleep(0.05)
+          child.kill()
+          if out is None:
+              print(json.dumps({"error": str(last)}))
+          else:
+              groups = []
+              for g in out:
+                  try:
+                      groups.append([getattr(g, "thread_id", None),
+                                     [t.task_name for t in g.awaited_by]])
+                  except Exception:
+                      continue
+              print(json.dumps({"groups": [g for g in groups if g[1]]}))
+          '''
+
+          def m_profiler(pybin):
+              out = subprocess.run([pybin, "-W", "ignore", "-c", PROF_PARENT],
+                                   capture_output=True, text=True, timeout=120)
+              if out.returncode != 0:
+                  return {"error": out.stderr.strip()[-200:]}
+              return json.loads(out.stdout.strip().splitlines()[-1])
+
+          def _call(binary, *args):
+              out = subprocess.run([binary, "-W", "ignore", os.path.abspath(__file__)]
+                                   + [str(x) for x in args], capture_output=True, text=True)
+              if out.returncode != 0:
+                  raise SystemExit(f"{binary} {args} failed:\n{out.stderr[-800:]}")
+              return json.loads(out.stdout.strip().splitlines()[-1])["v"]
+
+          def fn_create(b, n=100000):
+              return _call(b, "create", n)
+
+          def fn_alltasks(b, n, reps):
+              return _call(b, "alltasks", n, reps)
+
+          def fn_close(b, n):
+              dt, rep = _call(b, "close", n)
+              return dt, rep
+
+          def fn_rss(b, n=100000):
+              return _call(b, "rss", n)
+
+          def fn_retention(b):
+              return _call(b, "retention")
+
+          def fn_retention_server(b, batches, per):
+              return _call(b, "retention-server", batches, per)
+
+          def fn_contend(b, iters):
+              return _call(b, "contend", iters)
+
+          def fn_profiler(b):
+              return _call(b, "profiler")
+
+          def _med(xs):
+              return statistics.median(xs)
+
+          def _fmt(sec):
+              if sec < 1e-3:
+                  return f"{sec * 1e6:.1f} us"
+              if sec < 1:
+                  return f"{sec * 1e3:.2f} ms"
+              return f"{sec:.4f} s"
+
+          def suite(main_bin, branch_bin, rounds, cores, ft_main=None, ft_branch=None,
+                    iters=200000):
+              bins = [("main (per-thread, borrowed)", main_bin),
+                      ("branch (per-loop, strong)", branch_bin)]
+              print(f"\nmachine: {cores} core(s), load average {os.getloadavg()[0]:.2f}")
+              print(f"main python:   {main_bin}")
+              print(f"branch python: {branch_bin}\n")
+
+              cre = [[fn_create(b) for _ in range(rounds)] for _, b in bins]
+              print("create 100k tasks and cancel:")
+              for (label, _), xs in zip(bins, cre):
+                  print(f"  {label:32} median {_fmt(_med(xs)):>10}  spread {_fmt(min(xs))}-{_fmt(max(xs))}")
+
+              print("\nall_tasks() on one loop:")
+              for n, reps in ((1000, 20), (10000, 10), (100000, 5)):
+                  row = []
+                  for _, b in bins:
+                      samples = []
+                      for _ in range(max(1, rounds // 2)):
+                          samples.extend(fn_alltasks(b, n, reps))
+                      row.append(_med(samples))
+                  print(f"  {n:>7} pending: main {_fmt(row[0]):>10}   branch {_fmt(row[1]):>10}"
+                        f"   branch/main {row[1] / row[0]:.2f}")
+
+              print("\nclose() with pending tasks:")
+              for n in (1000, 10000):
+                  row = []
+                  for _, b in bins:
+                      times, reports = [], []
+                      for _ in range(max(1, rounds // 2)):
+                          dt, rep = fn_close(b, n)
+                          times.append(dt)
+                          reports.append(rep)
+                      row.append((_med(times), reports[0]))
+                  print(f"  {n:>7} pending: main {_fmt(row[0][0]):>10} / {row[0][1]} reports"
+                        f"   branch {_fmt(row[1][0]):>10} / {row[1][1]} reports")
+
+              print("\nresident memory with 100k pending tasks:")
+              for label, b in bins:
+                  print(f"  {label:32} {fn_rss(b):>8} kB")
+
+              print("\none forgotten task (references dropped, gc.collect):")
+              for label, b in bins:
+                  print(f"  {label:32} {'retained' if fn_retention(b) else 'collected'}")
+
+              print("\nforgotten tasks in a loop that never closes (10 batches x 10k):")
+              for label, b in bins:
+                  rows = fn_retention_server(b, 10, 10000)
+                  print(f"  {label:32} live tasks {rows[0][0]} -> {rows[-1][0]}"
+                        f"   rss {rows[0][1]} -> {rows[-1][1]} kB")
+
+              print("\nprofiler attribution, two loops on one thread:")
+              for label, b in bins:
+                  res = fn_profiler(b)
+                  if "error" in res:
+                      print(f"  {label:32} could not attach: {res['error'][:60]}")
+                  else:
+                      print(f"  {label:32} {len(res['groups'])} group(s): {res['groups']}")
+
+              print("\ncontended attribute access while another thread calls all_tasks():")
+              if cores < 2:
+                  print("  NOT MEASURED: this machine has one core, so two threads never run at")
+                  print("  the same time and any figure here would be a scheduling artefact.")
+                  print("  Re-run this script on a machine with 2 or more cores.")
+                  return
+              cbin = [(label, b) for (label, _), b in
+                      zip(bins, (ft_main or main_bin, ft_branch or branch_bin))]
+              if ft_main:
+                  print("  (free-threaded builds: the only configuration where the per-loop")
+                  print("   lock can cost anything, so it is measured there)")
+              for label, b in cbin:
+                  alone, contended, calls = fn_contend(b, iters)
+                  print(f"  {label:32} alone {_fmt(alone):>9}  contended {_fmt(contended):>9}"
+                        f"  ({contended / alone:.2f}x)  reader did {calls} all_tasks() calls")
+
+          def main():
+              cmd = sys.argv[1]
+              a = sys.argv[2:]
+              if cmd == "create":
+                  print(json.dumps({"v": m_create(int(a[0]))}))
+              elif cmd == "alltasks":
+                  print(json.dumps({"v": m_alltasks(int(a[0]), int(a[1]))}))
+              elif cmd == "close":
+                  print(json.dumps({"v": m_close(int(a[0]))}))
+              elif cmd == "rss":
+                  print(json.dumps({"v": m_rss(int(a[0]))}))
+              elif cmd == "retention":
+                  print(json.dumps({"v": m_retention()}))
+              elif cmd == "retention-server":
+                  print(json.dumps({"v": m_retention_server(int(a[0]), int(a[1]))}))
+              elif cmd == "contend":
+                  print(json.dumps({"v": m_contend(int(a[0]))}))
+              elif cmd == "profiler":
+                  print(json.dumps({"v": m_profiler(sys.executable)}))
+              elif cmd == "suite":
+                  ft_main = a[4] if len(a) > 4 and not a[4].startswith("--") else None
+                  ft_branch = a[5] if len(a) > 5 and not a[5].startswith("--") else None
+                  iters = 200000
+                  if "--iters" in a:
+                      iters = int(a[a.index("--iters") + 1])
+                  suite(a[0], a[1], int(a[2]), int(a[3]), ft_main, ft_branch, iters)
+              else:
+                  raise SystemExit(f"unknown command {cmd}")
+
+          if __name__ == "__main__":
+              main()
+          PY
+          python3 -c "import ast,sys; ast.parse(open('bench.py').read())"
+          echo "driver written: $(wc -l < bench.py) lines"
+
+      - name: build four interpreters
+        run: |
+          set -euo pipefail
+          jobs="$(nproc)"
+          # Each checkout is built in place: a clean checkout cannot host an
+          # out-of-tree build next to an in-tree one, and four checkouts are
+          # cheaper than cleaning and rebuilding the same tree twice.
+          for dir in main-rel main-ft branch-rel branch-ft; do
+            flags=""
+            case "$dir" in *-ft) flags="--disable-gil" ;; esac
+            echo "== configuring $dir ($flags)"
+            ( cd "$dir" && ./configure $flags > configure.log 2>&1 ) || {
+              echo "::error::configure failed for $dir"; tail -40 "$dir/configure.log"; exit 1; }
+            echo "== building $dir with $jobs jobs"
+            ( cd "$dir" && make -j"$jobs" > make.log 2>&1 ) || {
+              echo "::error::build failed for $dir"; tail -60 "$dir/make.log"; exit 1; }
+            [ -x "$dir/python" ] || { echo "::error::$dir/python was not produced"; exit 1; }
+          done
+
+      - name: verify the builds are what they claim
+        run: |
+          set -euo pipefail
+          fail=0
+          for cfg in rel ft; do
+            for label in main branch; do
+              py="$label-$cfg/python"
+              [ -x "$py" ] || { echo "::error::$py missing"; fail=1; continue; }
+              gil="$("$py" -c 'import sysconfig; print(sysconfig.get_config_var("Py_GIL_DISABLED") or 0)')"
+              echo "$py: Py_GIL_DISABLED=$gil  $("$py" -VV)"
+              if [ "$cfg" = "ft" ] && [ "$gil" != "1" ]; then
+                echo "::error::$py is not a free-threaded interpreter; the contention measurement would be meaningless"
+                fail=1
+              fi
+              if [ "$cfg" = "rel" ] && [ "$gil" = "1" ]; then
+                echo "::error::$py is free-threaded but was configured as release"
+                fail=1
+              fi
+            done
+          done
+          # and that the two trees really are the two designs
+          if grep -q _loop_task_registry main-rel/Lib/asyncio/tasks.py; then
+            echo "::error::the main revision already has the per-loop registry; wrong sha?"
+            fail=1
+          fi
+          grep -q _loop_task_registry branch-rel/Lib/asyncio/tasks.py || {
+            echo "::error::the branch revision has no per-loop registry; wrong sha?"
+            fail=1; }
+          exit "$fail"
+
+      - name: measure
+        run: |
+          set -euo pipefail
+          python3 bench.py suite \
+            main-rel/python branch-rel/python \
+            "${{ inputs.rounds }}" "$(nproc)" \
+            main-ft/python branch-ft/python \
+            --iters "${{ inputs.iters }}" | tee results.txt
+
+      - name: summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo '## bench task registry'
+            echo '```'
+            cat results.txt 2>/dev/null || echo 'no results'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: keep the raw output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: |
+            results.txt
+            */configure.log
+            */make.log
+          if-no-files-found: warn
