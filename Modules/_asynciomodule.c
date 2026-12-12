@@ -174,6 +174,7 @@ typedef struct _Py_AsyncioModuleDebugOffsets {
         uint64_t tasks;
         uint64_t ntasks;
         uint64_t owner_tid;
+        uint64_t released;
     } asyncio_registry;
     struct _asyncio_thread_state {
         uint64_t size;
@@ -202,6 +203,7 @@ GENERATE_DEBUG_SECTION(AsyncioDebug, Py_AsyncioModuleDebugOffsets _Py_AsyncioDeb
            .tasks = offsetof(LoopTaskSetObject, tasks),
            .ntasks = offsetof(LoopTaskSetObject, ntasks),
            .owner_tid = offsetof(LoopTaskSetObject, owner_tid),
+           .released = offsetof(LoopTaskSetObject, released),
        },
        .asyncio_thread_state = {
            .size = sizeof(_PyThreadStateImpl),

@@ -32,7 +32,9 @@
 
 enum {
     PY_REMOTE_DEBUG_OFFSETS_TOTAL_SIZE = 888,
-    PY_REMOTE_ASYNC_DEBUG_OFFSETS_TOTAL_SIZE = 128,
+    /* gh-91887: grown from 128 when asyncio_registry gained `released`, the
+       flag that lets the profiler skip a closed loop's registry. */
+    PY_REMOTE_ASYNC_DEBUG_OFFSETS_TOTAL_SIZE = 136,
 };
 
 /*
@@ -337,7 +339,8 @@ validate_fixed_field(
     APPLY(asyncio_registry, node, SIZEOF_LLIST_NODE, _Alignof(struct llist_node), buffer_size); \
     APPLY(asyncio_registry, tasks, sizeof(uintptr_t), _Alignof(uintptr_t), buffer_size); \
     APPLY(asyncio_registry, ntasks, sizeof(Py_ssize_t), _Alignof(Py_ssize_t), buffer_size); \
-    APPLY(asyncio_registry, owner_tid, sizeof(uint64_t), _Alignof(uint64_t), buffer_size)
+    APPLY(asyncio_registry, owner_tid, sizeof(uint64_t), _Alignof(uint64_t), buffer_size); \
+    APPLY(asyncio_registry, released, sizeof(int), _Alignof(int), buffer_size)
 
 #define PY_REMOTE_DEBUG_ASYNC_THREAD_STATE_FIELDS(APPLY, buffer_size) \
     APPLY(asyncio_thread_state, asyncio_running_loop, sizeof(uintptr_t), _Alignof(uintptr_t), buffer_size); \

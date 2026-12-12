@@ -198,6 +198,7 @@ struct _Py_AsyncioModuleDebugOffsets {
         uint64_t tasks;
         uint64_t ntasks;
         uint64_t owner_tid;
+        uint64_t released;
     } asyncio_registry;
     struct _asyncio_thread_state {
         uint64_t size;

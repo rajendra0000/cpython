@@ -981,6 +981,35 @@ append_awaited_by_registries(
         uintptr_t registry_addr = next_node
             - (uintptr_t)unwinder->async_debug_offsets.asyncio_registry.node;
 
+        /* gh-91887: a registry stays linked in the interpreter's index until
+           it is deallocated, so a loop that has been closed is still listed.
+           Skip it: a closed loop has nothing to await, and an entry that
+           exists only to say so costs a row in a table a user reads by eye.
+           A live loop with no tasks yet is still reported, which is why this
+           reads the flag rather than looking at the task count. */
+        int released = 0;
+        if (_Py_RemoteDebug_PagedReadRemoteMemory(
+                &unwinder->handle,
+                registry_addr + (uintptr_t)unwinder->async_debug_offsets.asyncio_registry.released,
+                sizeof(released),
+                (char *)&released) < 0) {
+            set_exception_cause(unwinder, PyExc_RuntimeError, "Failed to read loop registry released flag");
+            return -1;
+        }
+        if (released) {
+            /* Advance exactly as the end of the loop body does, so a skipped
+               registry costs one remote read and nothing else. */
+            if (_Py_RemoteDebug_PagedReadRemoteMemory(
+                    &unwinder->handle,
+                    next_node,
+                    sizeof(registry_node),
+                    registry_node) < 0) {
+                set_exception_cause(unwinder, PyExc_RuntimeError, "Failed to read next loop registry node");
+                return -1;
+            }
+            continue;
+        }
+
         uint64_t owner_tid = 0;
         if (_Py_RemoteDebug_PagedReadRemoteMemory(
                 &unwinder->handle,

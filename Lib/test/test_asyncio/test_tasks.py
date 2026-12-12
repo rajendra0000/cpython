@@ -3655,10 +3655,11 @@ class OwnerThreadTests(test_utils.TestCase):
         import _remote_debugging
         infos = _remote_debugging.RemoteUnwinder(
             os.getpid()).get_all_awaited_by()
-        # A registry stays linked until it is deallocated, so a loop that has
-        # been closed is still listed, with an empty task list. Only the
-        # entries that hold tasks say anything about which thread owns them.
-        return {info.thread_id for info in infos if info.awaited_by}
+        # Every entry the profiler reports is a live loop's registry: a
+        # registry stays linked until it is deallocated, but the profiler skips
+        # the ones close() has released. So a closed loop from an earlier test
+        # cannot contribute this thread's id here.
+        return {info.thread_id for info in infos}
 
     # The profiler reads the PyRuntime section of this process, so this needs
     # what the _remote_debugging tests themselves need: a platform and the
