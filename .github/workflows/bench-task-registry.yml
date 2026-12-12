@@ -45,7 +45,7 @@ on:
         required: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   bench:
@@ -520,3 +520,22 @@ jobs:
             */configure.log
             */make.log
           if-no-files-found: warn
+
+      - name: checkout self to publish the results
+        if: always()
+        uses: actions/checkout@v4
+        with:
+          path: self
+          ref: bench/task-registry
+
+      - name: publish the results to the branch
+        if: always()
+        run: |
+          set -euo pipefail
+          cp results.txt self/results.txt
+          cd self
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add results.txt
+          git commit -m "bench: results from run ${{ github.run_id }}" || exit 0
+          git push origin HEAD:bench/task-registry
