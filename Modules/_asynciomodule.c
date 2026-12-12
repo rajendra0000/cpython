@@ -2526,8 +2526,26 @@ registry_for_loop(asyncio_state *state, PyObject *loop, int create)
        is never run for this one private key: publication has to be pure C to be
        a single atomic step. */
     PyObject **dictptr = _PyObject_GetDictPtr(loop);
-    if (dictptr == NULL || *dictptr == NULL) {
+    if (dictptr == NULL) {
+        /* No instance dictionary at all (a loop with __slots__, or a C loop
+           such as uvloop's): it cannot hold a registry. */
         Py_RETURN_NONE;
+    }
+    if (*dictptr == NULL) {
+        /* The loop has a dictionary slot but has not materialised its dict yet.
+           Materialise it, the way the Python fallback does: a loop that accepts
+           attributes is supported whether or not an attribute has been set on
+           it, and refusing here made the two builds disagree about exactly the
+           loops the design says it supports. */
+        PyObject *dict = PyObject_GenericGetDict(loop, NULL);
+        if (dict == NULL) {
+            return NULL;
+        }
+        Py_DECREF(dict);
+        dictptr = _PyObject_GetDictPtr(loop);
+        if (dictptr == NULL || *dictptr == NULL) {
+            Py_RETURN_NONE;
+        }
     }
     registry = (PyObject *)new_registry(state);
     if (registry == NULL) {
