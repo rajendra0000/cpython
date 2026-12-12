@@ -72,7 +72,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: python/cpython
-          ref: ${{ inputs.main_sha }}
+          ref: ${{ inputs.main_sha || '037990a23ece95f931e3f01226acc1ebd24f371b' }}
           path: main-rel
           fetch-depth: 1
 
@@ -80,21 +80,21 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: python/cpython
-          ref: ${{ inputs.main_sha }}
+          ref: ${{ inputs.main_sha || '037990a23ece95f931e3f01226acc1ebd24f371b' }}
           path: main-ft
           fetch-depth: 1
 
       - name: checkout branch revision (release)
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch_sha }}
+          ref: ${{ inputs.branch_sha || 'f96aa5e0e1a530eed397de518cc9351166e81268' }}
           path: branch-rel
           fetch-depth: 1
 
       - name: checkout branch revision (free-threaded)
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.branch_sha }}
+          ref: ${{ inputs.branch_sha || 'f96aa5e0e1a530eed397de518cc9351166e81268' }}
           path: branch-ft
           fetch-depth: 1
 
@@ -495,9 +495,9 @@ jobs:
           set -euo pipefail
           python3 bench.py suite \
             main-rel/python branch-rel/python \
-            "${{ inputs.rounds }}" "$(nproc)" \
+            "${{ inputs.rounds || '3' }}" "$(nproc)" \
             main-ft/python branch-ft/python \
-            --iters "${{ inputs.iters }}" | tee results.txt
+            --iters "${{ inputs.iters || '200000' }}" | tee results.txt
 
       - name: summary
         if: always()
