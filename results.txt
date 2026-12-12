@@ -1,45 +1,50 @@
 
-machine: 4 core(s), load average 4.07
+machine: 4 core(s), load average 1.29
 main python:   main-rel/python
 branch python: branch-rel/python
 
 create 100k tasks and cancel:
-  main (per-thread, borrowed)      median  196.34 ms  spread 196.10 ms-198.86 ms
-  branch (per-loop, strong)        median  209.25 ms  spread 208.57 ms-210.38 ms
+  main (per-thread, borrowed)      median  197.03 ms  spread 195.36 ms-199.97 ms
+  branch (per-loop, strong)        median  215.97 ms  spread 162.29 ms-217.92 ms
 
 all_tasks() on one loop:
-     1000 pending: main    16.6 us   branch    14.7 us   branch/main 0.88
-    10000 pending: main   257.1 us   branch   222.0 us   branch/main 0.86
-   100000 pending: main    4.64 ms   branch    4.66 ms   branch/main 1.00
+     1000 pending: main    12.8 us   branch    11.4 us   branch/main 0.89
+    10000 pending: main   147.0 us   branch   141.7 us   branch/main 0.96
+   100000 pending: main    4.64 ms   branch    3.39 ms   branch/main 0.73
 
 close() with pending tasks:
-     1000 pending: main    44.6 us / 0 reports   branch   512.4 us / 1000 reports
-    10000 pending: main   116.3 us / 0 reports   branch    4.60 ms / 10000 reports
+     1000 pending: main    37.7 us / 0 reports   branch   406.4 us / 1000 reports
+    10000 pending: main   136.4 us / 0 reports   branch    3.73 ms / 10000 reports
 
 resident memory with 100k pending tasks:
-  main (per-thread, borrowed)        163012 kB
-  branch (per-loop, strong)          164176 kB
+  main (per-thread, borrowed)        163188 kB
+  branch (per-loop, strong)          164192 kB
 
 one forgotten task (references dropped, gc.collect):
   main (per-thread, borrowed)      collected
   branch (per-loop, strong)        retained
 
 forgotten tasks in a loop that never closes (10 batches x 10k):
-  main (per-thread, borrowed)      live tasks 0 -> 0   rss 30452 -> 29564 kB
-  branch (per-loop, strong)        live tasks 10000 -> 100000   rss 33592 -> 90096 kB
+  main (per-thread, borrowed)      live tasks 0 -> 0   rss 30452 -> 29752 kB
+  branch (per-loop, strong)        live tasks 10000 -> 100000   rss 33132 -> 89436 kB
 
 profiler attribution, two loops on one thread:
-  main (per-thread, borrowed)      1 group(s): [[45686, ['Task-1', 'Task-3']]]
-  branch (per-loop, strong)        2 group(s): [[45689, ['Task-1']], [45689, ['Task-3']]]
+  main (per-thread, borrowed)      1 group(s): [[48209, ['Task-1', 'Task-3']]]
+  branch (per-loop, strong)        2 group(s): [[48212, ['Task-1']], [48212, ['Task-3']]]
 
 contended attribute access, with a control reader:
   (free-threaded builds: the only configuration where the per-loop
    lock can cost anything, so it is measured there)
   main (per-thread, borrowed)
-    reader does trivial call     alone   5.34 ms  contended  19.54 ms  ( 3.66x)  reader calls 68228
-    reader does set allocation   alone   4.91 ms  contended   4.81 ms  ( 0.98x)  reader calls 11463
-    reader does all_tasks()      alone   4.72 ms  contended 594.60 ms  (125.96x)  reader calls 30431
+    reader does trivial call     three runs:  1.63x  1.64x  1.57x  median   1.63x
+    reader does set allocation   three runs:  1.01x  1.00x  1.03x  median   1.01x
+    reader does all_tasks()      three runs:613.03x574.39x583.65x  median 583.65x
   branch (per-loop, strong)
-    reader does trivial call     alone   4.77 ms  contended  24.50 ms  ( 5.13x)  reader calls 76477
-    reader does set allocation   alone   5.01 ms  contended   5.05 ms  ( 1.01x)  reader calls 11400
-    reader does all_tasks()      alone   4.77 ms  contended   9.51 ms  ( 1.99x)  reader calls 8597
+    reader does trivial call     three runs:  1.59x  1.66x  1.56x  median   1.59x
+    reader does set allocation   three runs:  1.00x  1.00x  1.00x  median   1.00x
+    reader does all_tasks()      three runs:  1.25x  1.25x  1.24x  median   1.25x
+
+cost of one all_tasks() call, 2000 calls each:
+  main (per-thread, borrowed)      own thread     0.33 us   other thread     0.40 us
+  branch (per-loop, strong)        own thread     0.40 us   other thread     0.41 us
+test_asyncio on the branch: pass
