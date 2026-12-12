@@ -2582,15 +2582,11 @@ release_registry(LoopTaskSetObject *registry)
     PyObject *py_tasks = registry->py_tasks;
     registry->py_tasks = NULL;
     PyMutex_Unlock(&registry->lock);
-    /* Unlinked before anything that can fail, because module_clear walks the
-       index until it is empty: a registry that stayed linked when this
-       function returned NULL would make that walk spin forever. */
-    PyInterpreterState *interp = _PyInterpreterState_GET();
-    PyMutex_Lock(&interp->asyncio_registries_lock);
-    if (registry->node.next != NULL) {
-        llist_remove(&registry->node);
-    }
-    PyMutex_Unlock(&interp->asyncio_registries_lock);
+    /* The registry stays linked in the interpreter's index until it is
+       deallocated. The fork reset has to reinitialise the mutex of every
+       registry a child inherits, released or not, and the index is the only
+       list that can reach them; module_clear skips the released ones instead
+       of relying on them being unlinked. */
     /* The returned list is allocated at its final size, so moving a task into
        it cannot fail: an append that failed used to drop the task's reference
        and leave it in no list at all, which lost the report close() owes it.
@@ -5072,23 +5068,47 @@ module_clear(PyObject *mod)
        code against a half-cleared module. release_registry unlinks before it
        can fail, so this walk always makes progress. */
     PyInterpreterState *interp = _PyInterpreterState_GET();
-    for (;;) {
-        PyMutex_Lock(&interp->asyncio_registries_lock);
-        struct llist_node *first = interp->asyncio_registries_head.next;
-        LoopTaskSetObject *registry = NULL;
-        if (first != &interp->asyncio_registries_head) {
-            registry = llist_data(first, LoopTaskSetObject, node);
-            /* Hold a reference across the gap: the loop that owns it may be
-               freed while the lock is not held. */
+    struct llist_node *head = &interp->asyncio_registries_head;
+    /* Detach the whole index in one step. A finalizer that runs while the
+       registries below are released can register a task on a live loop, which
+       creates a registry and links it - into the empty index, where it is none
+       of this walk's business. A walk that re-read the head each time would
+       follow that new registry too, and never end. */
+    PyMutex_Lock(&interp->asyncio_registries_lock);
+    struct llist_node *first = head->next;
+    if (first != head) {
+        struct llist_node *last = head->prev;
+        head->next = head;
+        head->prev = head;
+        /* Close the detached chain into its own circle. */
+        last->next = first;
+        first->prev = last;
+    }
+    PyMutex_Unlock(&interp->asyncio_registries_lock);
+    if (first != head) {
+        struct llist_node *node = first;
+        for (;;) {
+            struct llist_node *next = node->next == first ? NULL : node->next;
+            LoopTaskSetObject *registry =
+                llist_data(node, LoopTaskSetObject, node);
             Py_INCREF(registry);
+            /* Unlink from the detached chain before releasing: the reference
+               taken above is what keeps the registry alive, and its dealloc
+               must not find it still linked anywhere. */
+            node->prev->next = node->next;
+            node->next->prev = node->prev;
+            node->next = NULL;
+            node->prev = NULL;
+            if (!registry->released) {
+                PyObject *pending = release_registry(registry);
+                Py_XDECREF(pending);
+            }
+            Py_DECREF(registry);
+            if (next == NULL) {
+                break;
+            }
+            node = next;
         }
-        PyMutex_Unlock(&interp->asyncio_registries_lock);
-        if (registry == NULL) {
-            break;
-        }
-        PyObject *pending = release_registry(registry);
-        Py_XDECREF(pending);
-        Py_DECREF(registry);
     }
 
     Py_CLEAR(state->FutureIterType);
