@@ -301,9 +301,12 @@ class EagerTaskFactoryLoopTests:
 
 
     def test_failed_eager_start_does_not_register_the_task(self):
-        # gh-91887: a task whose eager step raised before it could suspend is
-        # never stepped again, so the loop must not own it. Otherwise
-        # asyncio.run() waits on a task that can never complete.
+        # gh-91887: the C Task registers before it runs the eager step and takes
+        # the registration back when that step fails, so this proves the unwind
+        # ran: the loop's task count is the same after the failure as before it.
+        # A registration that was never taken would pass this too, which is why
+        # the control task is there - and why the assertion is "unchanged"
+        # rather than "zero".
         async def coro():
             return 1
 
@@ -338,7 +341,9 @@ class EagerTaskFactoryLoopTests:
             self.assertEqual(counts, [(2, 2)])
 
         # Bounded: when the failed task is wrongly registered, asyncio.run()
-        # waits on it forever, and this has to fail rather than hang the suite.
+        # waits on it forever. The join bound turns that into a failed assertion
+        # instead of a hung suite; it says nothing about the counts, which are
+        # what the assertion above is for.
         errors = []
 
         def run():

@@ -4596,6 +4596,7 @@ class ReportOnceTests(test_utils.TestCase):
 
         task = loop.create_task(park())
         loop.run_until_complete(asyncio.sleep(0))
+        task_ref = weakref.ref(task)
         loop.close()
         self.assertEqual(len(reported), 1, reported)
         self.assertIn('destroyed but it is pending', reported[0])
@@ -4608,6 +4609,9 @@ class ReportOnceTests(test_utils.TestCase):
         del task, loop
         support.gc_collect()
         self.assertEqual(len(reported), 1, reported)
+        # A close() that kept the task alive would pass the count above while
+        # hiding the second report, so assert the release really released it.
+        self.assertIsNone(task_ref(), 'close() kept the task alive')
 
     def test_pending_python_task_is_reported_once(self):
         # gh-91887: the Python Task claims the report through the same single
@@ -4621,6 +4625,7 @@ class ReportOnceTests(test_utils.TestCase):
 
         task = tasks._PyTask(park(), loop=loop)
         loop.run_until_complete(asyncio.sleep(0))
+        task_ref = weakref.ref(task)
         loop.close()
         self.assertEqual(len(reported), 1, reported)
         self.assertIn('destroyed but it is pending', reported[0])
@@ -4632,6 +4637,7 @@ class ReportOnceTests(test_utils.TestCase):
         del task, loop
         support.gc_collect()
         self.assertEqual(len(reported), 1, reported)
+        self.assertIsNone(task_ref(), 'close() kept the task alive')
 
     def test_falsy_opt_out_is_honoured_at_close(self):
         # The opt-out is read for truth, which is how the finalizer has always
@@ -4973,39 +4979,33 @@ class FallbackContainerTests(test_utils.TestCase):
     # report from it, and the loop attribute would pin the task for the loop's
     # lifetime. It must therefore never be created beside the C one.
 
-    class Taskish:
-        def __init__(self, loop):
-            self._loop = loop
-
-        def done(self):
-            return False
-
     def test_the_fallback_container_is_never_created_beside_the_c_one(self):
         if not hasattr(tasks, '_register_py_task_c'):
             self.skipTest('needs the C accelerator')
 
-        class FakeLoop:
-            pass
+        # The supported path: a task the loop creates itself. The C side makes
+        # its own container under the private name, and the fallback must leave
+        # that alone. (Calling the hook with a hand-made object would test a
+        # private contract: it is documented as internal and expects a task
+        # that is already classified.)
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
 
-        class Foreign:
-            pass
+        async def park():
+            await asyncio.sleep(10)
 
-        # The C side accepts the loop: it creates its own container under the
-        # private name, and the fallback must leave that alone.
-        loop = FakeLoop()
-        self.assertTrue(tasks._register_py_task_c(loop, self.Taskish(loop)))
+        task = loop.create_task(park())
         self.assertIsNone(tasks._loop_task_registry(loop, create=True))
         self.assertEqual(type(loop._asyncio_tasks).__name__, '_LoopTaskSet')
+        self.assertIn(task, tasks._pending_tasks_snapshot(loop))
+        _close_coro(task)
 
-        # The C side refuses the loop: the fallback must refuse it too rather
-        # than create a container no hook would ever read.
-        stuck = Foreign()
-        stuck._asyncio_tasks = object()
-        self.assertFalse(
-            tasks._register_py_task_c(stuck, self.Taskish(stuck)))
-        self.assertIsNone(tasks._loop_task_registry(stuck, create=True))
+        # The C side refuses the loop once it is closed: the fallback must
+        # refuse it too rather than create a container no hook would ever read.
+        loop.close()
+        self.assertIsNone(tasks._loop_task_registry(loop, create=True))
         self.assertNotIsInstance(
-            stuck._asyncio_tasks, tasks._LoopTaskRegistry)
+            loop._asyncio_tasks, tasks._LoopTaskRegistry)
 
 
 class NoAcceleratorTests(test_utils.TestCase):
@@ -5182,6 +5182,45 @@ class CloseReportTests(test_utils.TestCase):
         task.cancel()
         _close_coro(task)
 
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires os.fork()')
+    def test_child_can_use_a_registry_it_inherited(self):
+        # gh-91887: the C fork walk reinitialises every linked registry's
+        # mutex in the child, because a registry can be created or released
+        # from any thread and the child can inherit the mutex held. Holding it
+        # at fork time cannot be arranged from Python (the C paths that take it
+        # call no Python while they hold it), so this asserts what is left that
+        # a fork can prove: the child inherits a linked registry it can read,
+        # release and register against, rather than a dead one.
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+
+        async def park():
+            await asyncio.sleep(10)
+
+        task = loop.create_task(park())
+        self.addCleanup(_close_coro, task)
+        loop.run_until_complete(asyncio.sleep(0))
+        self.assertEqual(tasks._pending_tasks_snapshot(loop), [task])
+
+        pid = os.fork()
+        if pid == 0:
+            status = 1
+            try:
+                if tasks._pending_tasks_snapshot(loop) != [task]:
+                    os._exit(2)
+                if tasks._release_loop_tasks(loop) != [task]:
+                    os._exit(3)
+                if tasks._pending_tasks_snapshot(loop) != []:
+                    os._exit(4)
+                status = 0
+            finally:
+                os._exit(status)
+
+        _, wait_status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(wait_status), 0)
+        # The parent's registry is untouched by the child's release.
+        self.assertEqual(tasks._pending_tasks_snapshot(loop), [task])
+
     def test_closed_loop_owns_nothing(self):
         if tasks._register_py_task_c is None:
             self.skipTest('needs the accelerator')
@@ -5190,14 +5229,22 @@ class CloseReportTests(test_utils.TestCase):
         async def coro():
             await asyncio.sleep(10)
 
+        async def park():
+            await asyncio.sleep(10)
+
         task = loop.create_task(coro())
+        # A real task of the loop's own type, built while the loop is open, so
+        # the post-close refusal can only come from the closed loop: the C hook
+        # trusts its caller about the type (it is internal and documented so).
+        late = tasks._CTask(park(), loop=loop)
         loop.close()
 
         self.assertEqual(tasks._pending_tasks_snapshot(loop), [])
         self.assertEqual(tasks._release_loop_tasks(loop), [])
         # Registering after close() must not build a registry that no close()
         # will ever release.
-        self.assertFalse(tasks._register_py_task_c(loop, object()))
+        self.assertFalse(tasks._register_py_task_c(loop, late))
+        _close_coro(late)
         self.assertEqual(tasks._pending_tasks_snapshot(loop), [])
         _close_coro(task)
 
