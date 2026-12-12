@@ -2509,33 +2509,44 @@ registry_for_loop(asyncio_state *state, PyObject *loop, int create)
     LoopTaskSetObject *reg = (LoopTaskSetObject *)registry;
     PyInterpreterState *interp = _PyInterpreterState_GET();
     PyObject *winner = NULL;
-    PyMutex_Lock(&interp->asyncio_registries_lock);
-    int found = PyDict_GetItemRef(*dictptr, &_Py_ID(_asyncio_tasks), &winner);
+    int found;
+    int published = 0;
+    /* The check and the publication are one step on the dictionary itself,
+       under its own critical section, rather than under the interpreter's
+       registry lock. A dictionary insert can allocate, and an allocation can
+       collect and run a finalizer that wants the registry lock - a
+       non-recursive lock this thread would then be holding. */
+    Py_BEGIN_CRITICAL_SECTION(*dictptr);
+    found = PyDict_GetItemRef(*dictptr, &_Py_ID(_asyncio_tasks), &winner);
+    if (found == 0) {
+        if (PyDict_SetItem(*dictptr, &_Py_ID(_asyncio_tasks), registry) < 0) {
+            found = -1;
+        }
+        else {
+            published = 1;
+        }
+    }
+    Py_END_CRITICAL_SECTION();
     if (found < 0) {
-        PyMutex_Unlock(&interp->asyncio_registries_lock);
         Py_DECREF(registry);
         return NULL;
     }
-    if (found > 0) {
+    if (!published) {
         if (Py_IS_TYPE(winner, state->LoopTaskSetType)) {
             /* Someone else published first: use theirs and never link ours. */
-            PyMutex_Unlock(&interp->asyncio_registries_lock);
             Py_DECREF(registry);
             return winner;
         }
         /* The loop uses this name for something of its own. Leave the value
            exactly as it is and treat the loop as untrackable: it keeps today's
            behaviour through the module weak set rather than being overwritten. */
-        PyMutex_Unlock(&interp->asyncio_registries_lock);
         Py_DECREF(winner);
         Py_DECREF(registry);
         Py_RETURN_NONE;
     }
-    if (PyDict_SetItem(*dictptr, &_Py_ID(_asyncio_tasks), registry) < 0) {
-        PyMutex_Unlock(&interp->asyncio_registries_lock);
-        Py_DECREF(registry);
-        return NULL;
-    }
+    /* Link the registry we just published, so module teardown can find it.
+       Nothing that can run Python happens under this lock. */
+    PyMutex_Lock(&interp->asyncio_registries_lock);
     if (reg->node.next == NULL) {
         llist_insert_tail(&interp->asyncio_registries_head, &reg->node);
     }
