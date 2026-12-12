@@ -2428,9 +2428,12 @@ loop_task_registry_clear(PyObject *op)
     PyMutex_Unlock(&registry->lock);
     for (Py_ssize_t i = 0; i < ntasks; i++) {
         TaskObj *task = (TaskObj *)tasks[i];
+        PyObject *registry_ref = NULL;
+        Py_BEGIN_CRITICAL_SECTION(task);
         task->task_registered = 0;
-        PyObject *registry_ref = task->task_registry;
+        registry_ref = task->task_registry;
         task->task_registry = NULL;
+        Py_END_CRITICAL_SECTION();
         Py_XDECREF(registry_ref);
         Py_DECREF(task);
     }
@@ -2678,11 +2681,18 @@ release_registry(LoopTaskSetObject *registry)
             TaskObj *task = (TaskObj *)tasks[i];
             /* The list took the array's reference; the task's own reference to
                the registry is dropped here, so a later unregister_task() finds
-               no pointer and does not need the registry's lock. */
+               no pointer and does not need the registry's lock. The pointer is
+               taken under the task's critical section, the same way
+               unregister_task() takes it: otherwise two threads can both read
+               it and both drop the reference. */
+            PyObject *task_registry_ref = NULL;
+            Py_BEGIN_CRITICAL_SECTION(task);
             if (task->task_registry != NULL) {
+                task_registry_ref = task->task_registry;
                 task->task_registry = NULL;
-                Py_DECREF(registry);
             }
+            Py_END_CRITICAL_SECTION();
+            Py_XDECREF(task_registry_ref);
             PyList_SET_ITEM(pending, i, tasks[i]);
         }
         for (Py_ssize_t i = 0; i < npy; i++) {
@@ -2713,8 +2723,10 @@ register_task_in_weak_set(asyncio_state *state, TaskObj *task, PyObject *saved)
         return -1;
     }
     Py_DECREF(res);
+    Py_BEGIN_CRITICAL_SECTION(task);
     task->task_registered = 1;
     task->task_foreign = 1;
+    Py_END_CRITICAL_SECTION();
     PyErr_SetRaisedException(saved);
     return 0;
 }
@@ -2727,11 +2739,14 @@ register_task_in_weak_set(asyncio_state *state, TaskObj *task, PyObject *saved)
 static int
 register_task(TaskObj *task)
 {
-    if (task->task_registered) {
-        return 0;
-    }
-    if (task->task_loop == NULL) {
+    int registered;
+    Py_BEGIN_CRITICAL_SECTION(task);
+    registered = task->task_registered;
+    if (!registered && task->task_loop == NULL) {
         task->task_registered = 1;
+    }
+    Py_END_CRITICAL_SECTION();
+    if (registered || task->task_loop == NULL) {
         return 0;
     }
     PyObject *saved = PyErr_GetRaisedException();
@@ -2785,8 +2800,15 @@ register_task(TaskObj *task)
             reg->tasks[reg->ntasks++] = Py_NewRef(task);
             reg->version++;
             reg->owner_tid = (uint64_t)_PyThreadState_GET()->native_thread_id;
+            /* The flags are written under the task's own critical section, the
+               same one unregister_task() claims them with, so the two cannot
+               interleave. Holding the registry lock here and the task section
+               there is not an inversion: unregister_task() releases the task
+               section before it takes the registry lock. */
+            Py_BEGIN_CRITICAL_SECTION(task);
             task->task_registered = 1;
             task->task_registry = registry;   /* the reference is transferred */
+            Py_END_CRITICAL_SECTION();
             PyMutex_Unlock(&reg->lock);
             break;
         }

@@ -126,6 +126,15 @@ visible by :func:`asyncio.all_tasks` and :func:`asyncio.current_task`:
 
    The function should be called when a task is about to finish.
 
+   .. impl-detail::
+
+      ``_asyncio._register_py_task`` and ``_asyncio._unregister_py_task`` are
+      internal halves of these two functions, used by the pure-Python task
+      implementation once it has decided how a task is tracked. They trust
+      their caller: a task passed to them directly is expected to be an
+      :class:`asyncio.Task` or a subclass. Task types the loop cannot own are
+      routed to the module-level weak set by :func:`_register_task` itself.
+
 .. function:: _enter_task(loop, task)
 
    Switch the current task to the *task* argument.
