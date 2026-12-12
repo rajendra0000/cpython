@@ -70,7 +70,7 @@ jobs:
             libsqlite3-dev uuid-dev tk-dev libncurses-dev
 
       - name: checkout main revision (release)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: python/cpython
           ref: ${{ inputs.main_sha || '037990a23ece95f931e3f01226acc1ebd24f371b' }}
@@ -78,7 +78,7 @@ jobs:
           fetch-depth: 1
 
       - name: checkout main revision (free-threaded)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: python/cpython
           ref: ${{ inputs.main_sha || '037990a23ece95f931e3f01226acc1ebd24f371b' }}
@@ -86,14 +86,14 @@ jobs:
           fetch-depth: 1
 
       - name: checkout branch revision (release)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.branch_sha || 'f96aa5e0e1a530eed397de518cc9351166e81268' }}
           path: branch-rel
           fetch-depth: 1
 
       - name: checkout branch revision (free-threaded)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.branch_sha || 'f96aa5e0e1a530eed397de518cc9351166e81268' }}
           path: branch-ft
@@ -513,7 +513,7 @@ jobs:
 
       - name: keep the raw output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bench-results
           path: |
@@ -524,7 +524,7 @@ jobs:
 
       - name: checkout self to publish the results
         if: always()
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: self
           ref: bench/task-registry
