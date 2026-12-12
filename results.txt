@@ -1,39 +1,39 @@
 
-machine: 4 core(s), load average 4.28
+machine: 4 core(s), load average 5.08
 main python:   main-rel/python
 branch python: branch-rel/python
 
 create 100k tasks and cancel:
-  main (per-thread, borrowed)      median  213.29 ms  spread 211.54 ms-226.19 ms
-  branch (per-loop, strong)        median  240.72 ms  spread 236.14 ms-247.85 ms
+  main (per-thread, borrowed)      median  242.04 ms  spread 238.81 ms-245.04 ms
+  branch (per-loop, strong)        median  254.92 ms  spread 254.82 ms-255.89 ms
 
 all_tasks() on one loop:
-     1000 pending: main    18.5 us   branch    17.5 us   branch/main 0.95
-    10000 pending: main   227.0 us   branch   179.7 us   branch/main 0.79
-   100000 pending: main    5.84 ms   branch    3.66 ms   branch/main 0.63
+     1000 pending: main    21.7 us   branch    20.3 us   branch/main 0.93
+    10000 pending: main   322.3 us   branch   242.9 us   branch/main 0.75
+   100000 pending: main    4.81 ms   branch    4.20 ms   branch/main 0.87
 
 close() with pending tasks:
-     1000 pending: main    39.3 us / 0 reports   branch   601.8 us / 1000 reports
-    10000 pending: main   100.8 us / 0 reports   branch    5.72 ms / 10000 reports
+     1000 pending: main    46.3 us / 0 reports   branch   653.7 us / 1000 reports
+    10000 pending: main   110.7 us / 0 reports   branch    6.46 ms / 10000 reports
 
 resident memory with 100k pending tasks:
-  main (per-thread, borrowed)        163064 kB
-  branch (per-loop, strong)          164220 kB
+  main (per-thread, borrowed)        162960 kB
+  branch (per-loop, strong)          164212 kB
 
 one forgotten task (references dropped, gc.collect):
   main (per-thread, borrowed)      collected
   branch (per-loop, strong)        retained
 
 forgotten tasks in a loop that never closes (10 batches x 10k):
-  main (per-thread, borrowed)      live tasks 0 -> 0   rss 30440 -> 29552 kB
-  branch (per-loop, strong)        live tasks 10000 -> 100000   rss 33464 -> 89728 kB
+  main (per-thread, borrowed)      live tasks 0 -> 0   rss 30396 -> 29692 kB
+  branch (per-loop, strong)        live tasks 10000 -> 100000   rss 33520 -> 89876 kB
 
 profiler attribution, two loops on one thread:
-  main (per-thread, borrowed)      1 group(s): [[45709, ['Task-1', 'Task-3']]]
-  branch (per-loop, strong)        2 group(s): [[45712, ['Task-1']], [45712, ['Task-3']]]
+  main (per-thread, borrowed)      1 group(s): [[46030, ['Task-1', 'Task-3']]]
+  branch (per-loop, strong)        2 group(s): [[46033, ['Task-1']], [46033, ['Task-3']]]
 
 contended attribute access while another thread calls all_tasks():
   (free-threaded builds: the only configuration where the per-loop
    lock can cost anything, so it is measured there)
-  main (per-thread, borrowed)      alone   6.72 ms  contended  1.9049 s  (283.49x)  reader did 131373 all_tasks() calls
-  branch (per-loop, strong)        alone   6.68 ms  contended   7.18 ms  (1.08x)  reader did 6220 all_tasks() calls
+  main (per-thread, borrowed)      alone   7.09 ms  contended 254.85 ms  (35.95x)  reader did 19247 all_tasks() calls
+  branch (per-loop, strong)        alone   6.82 ms  contended  12.35 ms  (1.81x)  reader did 8485 all_tasks() calls
